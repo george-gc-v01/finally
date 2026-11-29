@@ -1,6 +1,6 @@
 # Market Data Backend — Summary
 
-**Status:** Complete, tested, reviewed, all issues resolved.
+**Status:** Simulator and Massive providers complete, tested and reviewed. **Extension required:** PLAN.md §6 now makes Yahoo (`yfinance.AsyncWebSocket`) the real-data provider and changes the price model and SSE format. See PLAN.md §6 "Required Changes to the Market Module". The SSE format described below will change.
 
 ## What Was Built
 
