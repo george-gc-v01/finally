@@ -1,14 +1,16 @@
 """FinAlly Market Data Simulator Demo.
 
 Run with:  uv run market_data_demo.py
+           MARKET_DATA_PROVIDER=yahoo uv run market_data_demo.py   # real prices
 
-Displays a live-updating terminal dashboard of simulated stock prices
-using the GBM simulator and Rich library.
+Displays a live-updating terminal dashboard of prices from the configured
+provider (simulator by default, with static seeds) using the Rich library.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections import deque
 
@@ -19,9 +21,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from app.market.cache import PriceCache
-from app.market.seed_prices import SEED_PRICES
-from app.market.simulator import SimulatorDataSource
+from app.market import PriceCache, create_market_data
 
 # Sparkline characters, low to high
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
@@ -68,13 +68,14 @@ def build_table(
     table.add_column("Ticker", style="bold bright_white", width=8)
     table.add_column("Price", justify="right", width=10)
     table.add_column("Change", justify="right", width=9)
-    table.add_column("Chg %", justify="right", width=8)
+    table.add_column("Day %", justify="right", width=8)
     table.add_column("", width=3)  # arrow
     table.add_column("Sparkline", width=42, no_wrap=True)
 
+    views = cache.views()
     for ticker in TICKERS:
-        update = cache.get(ticker)
-        if update is None:
+        update = views.get(ticker)
+        if update is None or update.price is None:
             table.add_row(ticker, "---", "---", "---", "", "")
             continue
 
@@ -90,8 +91,13 @@ def build_table(
             arrow = "[bright_black]\u2500[/]"
 
         price_str = f"[{color}]${format_price(update.price)}[/]"
-        change_str = f"[{color}]{update.change:+.2f}[/]"
-        pct_str = f"[{color}]{update.change_percent:+.2f}%[/]"
+        change_str = f"[{color}]{update.change or 0:+.2f}[/]"
+        daily = update.daily_change_percent
+        pct_str = f"[{color}]{daily:+.2f}%[/]" if daily is not None else "[bright_black]—[/]"
+        if update.status.value == "stale":
+            price_str = (
+                f"[bright_black]${format_price(update.price)} ({update.age_seconds:.0f}s)[/]"
+            )
 
         # Sparkline from history
         vals = list(history.get(ticker, []))
@@ -138,7 +144,11 @@ def build_dashboard(
     # Header
     header_text = Text.assemble(
         ("  FinAlly ", "bold bright_yellow"),
-        ("Market Data Simulator", "bold bright_white"),
+        ("Market Data", "bold bright_white"),
+        ("  |  ", "bright_black"),
+        (f"{cache.provider_name} · {cache.provider_status().value}", "bright_green"),
+        ("  |  ", "bright_black"),
+        (_market_label(cache), "bright_white"),
         ("  |  ", "bright_black"),
         (f"{elapsed:5.1f}s elapsed", "bright_cyan"),
         ("  |  ", "bright_black"),
@@ -165,8 +175,13 @@ def build_dashboard(
     return layout
 
 
-def print_summary(cache: PriceCache) -> None:
-    """Print final summary comparing to seed prices."""
+def _market_label(cache: PriceCache) -> str:
+    m = cache.market_state()
+    return f"market {m.state}" + (f" ({m.session})" if m.session else "")
+
+
+def print_summary(cache: PriceCache, start_prices: dict[str, float]) -> None:
+    """Print final summary comparing to the starting prices."""
     console = Console()
     console.print()
     console.print("[bold bright_yellow]  FinAlly[/] [bold]Session Summary[/]")
@@ -174,14 +189,14 @@ def print_summary(cache: PriceCache) -> None:
 
     table = Table(border_style="bright_black", header_style="bold bright_white", expand=False)
     table.add_column("Ticker", style="bold bright_white", width=8)
-    table.add_column("Seed Price", justify="right", width=12)
+    table.add_column("Start Price", justify="right", width=12)
     table.add_column("Final Price", justify="right", width=12)
     table.add_column("Session Change", justify="right", width=14)
 
     for ticker in TICKERS:
-        seed = SEED_PRICES.get(ticker, 0)
+        seed = start_prices.get(ticker, 0)
         update = cache.get(ticker)
-        if update is None:
+        if update is None or update.price is None:
             continue
         final = update.price
         session_change = ((final - seed) / seed) * 100 if seed else 0
@@ -206,8 +221,12 @@ def print_summary(cache: PriceCache) -> None:
 
 async def run() -> None:
     """Main demo loop."""
-    cache = PriceCache()
-    source = SimulatorDataSource(price_cache=cache, update_interval=0.5)
+    env = dict(os.environ)
+    env.setdefault("SIMULATOR_LIVE_SEEDS", "false")
+    md = create_market_data(env)
+    cache, source = md.cache, md.source
+    for ticker in TICKERS:
+        cache.track(ticker)  # reconciliation's job in the app; done directly here
 
     # Per-ticker price history for sparklines
     history: dict[str, deque] = {t: deque(maxlen=40) for t in TICKERS}
@@ -219,10 +238,12 @@ async def run() -> None:
     start_time = time.time()
 
     # Seed initial history points
+    start_prices: dict[str, float] = {}
     for ticker in TICKERS:
         update = cache.get(ticker)
-        if update:
+        if update and update.price is not None:
             history[ticker].append(update.price)
+            start_prices[ticker] = update.price
 
     try:
         with Live(
@@ -240,14 +261,17 @@ async def run() -> None:
                 last_version = cache.version
 
                 # Record history & detect events
+                views = cache.views()
                 for ticker in TICKERS:
-                    update = cache.get(ticker)
-                    if update is None:
+                    update = views.get(ticker)
+                    if update is None or update.price is None:
                         continue
-                    history[ticker].append(update.price)
+                    start_prices.setdefault(ticker, update.price)
+                    if not history[ticker] or history[ticker][-1] != update.price:
+                        history[ticker].append(update.price)
 
                     # Log notable moves
-                    if abs(update.change_percent) > 1.0:
+                    if update.change_percent is not None and abs(update.change_percent) > 1.0:
                         direction = "\u25b2" if update.direction == "up" else "\u25bc"
                         color = "green" if update.direction == "up" else "red"
                         timestamp = time.strftime("%H:%M:%S")
@@ -265,7 +289,7 @@ async def run() -> None:
     finally:
         await source.stop()
 
-    print_summary(cache)
+    print_summary(cache, start_prices)
 
 
 if __name__ == "__main__":

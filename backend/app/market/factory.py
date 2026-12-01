@@ -1,31 +1,83 @@
-"""Factory for creating market data sources."""
+"""Provider selection (PLAN §5). No fallback between providers."""
 
 from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 from .cache import PriceCache
-from .interface import MarketDataSource
-from .massive_client import MassiveDataSource
-from .simulator import SimulatorDataSource
+from .errors import MarketConfigError
+from .interface import MarketDataSource, SymbolLookup
+from .market_hours import AlwaysOpenCalendar, MarketCalendar, NyseCalendar
+from .yahoo_quotes import YahooQuoteClient
 
 logger = logging.getLogger(__name__)
 
+_FALSE = {"false", "0", "no", "off"}
+PROVIDERS = ("simulator", "yahoo", "massive")
 
-def create_market_data_source(price_cache: PriceCache) -> MarketDataSource:
-    """Create the appropriate market data source based on environment variables.
 
-    - MASSIVE_API_KEY set and non-empty → MassiveDataSource (real market data)
-    - Otherwise → SimulatorDataSource (GBM simulation)
+@dataclass
+class MarketData:
+    """Everything the rest of the backend needs from the market module."""
 
-    Returns an unstarted source. Caller must await source.start(tickers).
+    cache: PriceCache
+    source: MarketDataSource
+    lookup: SymbolLookup
+    calendar: MarketCalendar
+
+
+def create_market_data(env: Mapping[str, str] | None = None) -> MarketData:
+    """Build the configured provider. Raises MarketConfigError on bad configuration.
+
+    - MARKET_DATA_PROVIDER unset/empty/simulator → simulator (SIMULATOR_LIVE_SEEDS, default true)
+    - yahoo   → Yahoo WebSocket + REST
+    - massive → Massive REST poller; requires MASSIVE_API_KEY
+    A MASSIVE_API_KEY on its own never selects Massive. Returns an unstarted source.
     """
-    api_key = os.environ.get("MASSIVE_API_KEY", "").strip()
+    env = os.environ if env is None else env
+    provider = (env.get("MARKET_DATA_PROVIDER") or "simulator").strip().lower() or "simulator"
 
-    if api_key:
-        logger.info("Market data source: Massive API (real data)")
-        return MassiveDataSource(api_key=api_key, price_cache=price_cache)
-    else:
-        logger.info("Market data source: GBM Simulator")
-        return SimulatorDataSource(price_cache=price_cache)
+    if provider == "simulator":
+        from .simulator import SimulatorDataSource, SimulatorLookup
+
+        live = (env.get("SIMULATOR_LIVE_SEEDS") or "true").strip().lower() not in _FALSE
+        cal = AlwaysOpenCalendar()
+        cache = PriceCache("simulator", cal)
+        source = SimulatorDataSource(
+            cache, live_seeds=live, quote_client=YahooQuoteClient() if live else None
+        )
+        logger.info("Market data provider: simulator (live seeds: %s)", live)
+        return MarketData(cache, source, SimulatorLookup(source, cache), cal)
+
+    if provider == "yahoo":
+        from .yahoo_client import YahooDataSource, YahooLookup
+
+        cal, quotes = NyseCalendar(), YahooQuoteClient()
+        cache = PriceCache("yahoo", cal)
+        logger.info("Market data provider: yahoo")
+        return MarketData(cache, YahooDataSource(cache, quotes), YahooLookup(quotes, cache), cal)
+
+    if provider == "massive":
+        key = (env.get("MASSIVE_API_KEY") or "").strip()
+        if not key:
+            raise MarketConfigError("MASSIVE_API_KEY is required for the massive provider")
+        from massive import RESTClient
+
+        from .massive_client import REST_TIMEOUT, MassiveDataSource, MassiveLookup
+
+        cal = NyseCalendar()
+        client = RESTClient(
+            api_key=key, connect_timeout=REST_TIMEOUT, read_timeout=REST_TIMEOUT, retries=1
+        )
+        cache = PriceCache("massive", cal)
+        logger.info("Market data provider: massive")
+        return MarketData(
+            cache, MassiveDataSource(key, cache, client=client), MassiveLookup(client, cache), cal
+        )
+
+    raise MarketConfigError(
+        f"Unknown MARKET_DATA_PROVIDER {provider!r} (expected simulator, yahoo or massive)"
+    )

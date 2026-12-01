@@ -1,104 +1,70 @@
 # Market Data Backend — Summary
 
-**Status:** Simulator and Massive providers complete, tested and reviewed. **Extension required:** PLAN.md §6 now makes Yahoo (`yfinance.AsyncWebSocket`) the real-data provider and changes the price model and SSE format. See PLAN.md §6 "Required Changes to the Market Module". The SSE format described below will change.
+**Status:** Complete for PLAN.md §6 "Required Changes to the Market Module" (items 1–8), implemented from `MARKET_DATA_DESIGN.md`. All defects from `MARKET_DATA_REVIEW.md` (2026-12-01) are fixed and covered by regression tests. **232 tests pass** (Python 3.12 and 3.13), 97% line coverage, `ruff check` and `ruff format --check` are clean.
 
-## What Was Built
+Not part of this module (owned by the portfolio/API layer, see design §13): the tracking coordinator and reconciliation, trade execution, valuation/snapshots, HTTP error envelopes, `app/main.py` lifespan.
 
-A complete market data subsystem in `backend/app/market/` (8 modules, ~500 lines) providing live price simulation and real market data via a unified interface.
-
-### Architecture
+## Architecture
 
 ```
-MarketDataSource (ABC)
-├── SimulatorDataSource  →  GBM simulator (default, no API key needed)
-└── MassiveDataSource    →  Polygon.io REST poller (when MASSIVE_API_KEY set)
-        │
-        ▼
-   PriceCache (thread-safe, in-memory)
-        │
-        ├──→ SSE stream endpoint (/api/stream/prices)
-        ├──→ Portfolio valuation
-        └──→ Trade execution
+env ──► create_market_data() ──► MarketData(cache, source, lookup, calendar)
+
+MarketDataSource (lifecycle)            SymbolLookup (side-effect free)
+├── SimulatorDataSource  GBM, 500ms     ├── SimulatorLookup
+├── YahooDataSource      WS + REST      ├── YahooLookup   (v7 quote: quoteType / US market)
+└── MassiveDataSource    REST poll      └── MassiveLookup (ticker details + snapshot)
+            │ update / status                    │ LookupResult (request-local)
+            ▼                                    ▼
+PriceCache: Quote per tracked ticker, provider status, coverage generation, version
+            │  status.py (pure)  ◄── MarketCalendar (NyseCalendar / AlwaysOpenCalendar)
+            ├──► /api/stream/prices  (SSE full snapshots, 500ms check, 5s heartbeat)
+            ├──► watchlist / portfolio valuation (QuoteView)
+            └──► trade eligibility (PriceStatus.LIVE only)
+
+Tracking coordinator (portfolio layer) ── reconcile ──► cache.track/untrack, source.add/remove_ticker
 ```
 
-### Modules
+## Modules (`backend/app/market/`)
 
 | File | Purpose |
-|------|---------|
-| `models.py` | `PriceUpdate` — immutable frozen dataclass (ticker, price, previous_price, timestamp, change, direction) |
-| `interface.py` | `MarketDataSource` — abstract base class defining `start/stop/add_ticker/remove_ticker/get_tickers` |
-| `cache.py` | `PriceCache` — thread-safe price store with version counter for SSE change detection |
-| `seed_prices.py` | Realistic seed prices, per-ticker GBM params (drift/volatility), correlation groups |
-| `simulator.py` | `GBMSimulator` (Geometric Brownian Motion with Cholesky-correlated moves) + `SimulatorDataSource` |
-| `massive_client.py` | `MassiveDataSource` — REST polling client for Polygon.io via the `massive` package |
-| `factory.py` | `create_market_data_source()` — selects simulator or Massive based on `MASSIVE_API_KEY` env var |
-| `stream.py` | `create_stream_router()` — FastAPI SSE endpoint factory using version-based change detection |
+|---|---|
+| `factory.py` | `create_market_data(env)`: `MARKET_DATA_PROVIDER` = simulator (default) / yahoo / massive; `MarketConfigError` on unknown values or `massive` without a key; no fallback |
+| `cache.py` | `PriceCache`: membership (`track`/`untrack`), `update()` rules (rejects untracked, ≤0, NaN, obsolete generations; never overwrites newer quotes), dated baselines, provider status, degraded detection, coverage generations, `view`/`views`/`snapshot`/`evaluate` |
+| `status.py` | Pure `compute_status` (pending / live / stale), `daily_change`, half-up 4 dp rounding |
+| `models.py` | `Quote`, `QuoteView`, `LookupResult`, `LookupBatch`, `MarketState`, enums, `MAX_TRACKED_TICKERS = 50` |
+| `market_hours.py` | Offline NYSE calendar (`holidays`), sessions pre/regular/post, 13:00 early closes, trading dates rolling at 04:00 ET |
+| `interface.py` | `MarketDataSource`, `SymbolLookup`, `install_lookup`, `cancel_tasks` |
+| `symbols.py`, `errors.py` | `normalize_ticker` (grammar, `BRK-B`→`BRK.B`), Yahoo mapping; `InvalidTickerError` (422), `UnknownSymbolError` (404), `ProviderUnavailableError` (503), `MarketConfigError` |
+| `simulator.py`, `live_seeds.py`, `seed_prices.py` | GBM with Cholesky correlation, injectable RNG, 4 dp; live Yahoo seeds with static/random fallback; daily simulated baseline |
+| `yahoo_client.py` | Provider-owned WebSocket loop (new socket per connect, 15s re-subscribe heartbeat, backoff 1s→60s with jitter), REST refreshes, watchdog (degraded 60s regular / 10 min pre-post, suspend detection, 04:00 rollover, minute repair) |
+| `yahoo_stream.py`, `yahoo_quotes.py` | Protobuf frame decoding (ms time, missing fields = unknown); batched v7 REST quotes with 5s timeout |
+| `massive_client.py` | Massive poller and lookup: real `TickerSnapshot` parsing (lastTrade ns → minute bar → day bar), `prevDay.c`, auth vs transient failures |
+| `stream.py` | `create_stream_router(cache)` (new router per call) and the testable `sse_events()` generator |
 
-### Key Design Decisions
+## Verified against live services (2026-12-01, post-market session)
 
-- **Strategy pattern** — both data sources implement the same ABC; downstream code is source-agnostic
-- **PriceCache as single point of truth** — producers write, consumers read; no direct coupling
-- **GBM with correlated moves** — Cholesky decomposition of sector-based correlation matrix; tech stocks correlate at 0.6, finance at 0.5, cross-sector at 0.3
-- **Random shock events** — ~0.1% chance per tick per ticker of a 2-5% move for visual drama
-- **SSE over WebSockets** — simpler, one-way push, universal browser support
+- Yahoo REST: AAPL/SPY/BRK.B accepted, BTC-USD rejected as `CRYPTOCURRENCY`, unknown symbol absent.
+- Yahoo WebSocket: connected, streamed post-market trades for 5 tickers including `BRK.B`, all `live` with `ready` baselines.
 
 ## Test Suite
 
-**73 tests, all passing.** 6 test modules in `backend/tests/market/`.
-
-| Module | Tests | Coverage |
-|--------|-------|----------|
-| test_models.py | 11 | models.py: 100% |
-| test_cache.py | 13 | cache.py: 100% |
-| test_simulator.py | 17 | simulator.py: 98% |
-| test_simulator_source.py | 10 | (integration tests) |
-| test_factory.py | 7 | factory.py: 100% |
-| test_massive.py | 13 | massive_client.py: 56% (expected — API methods mocked) |
-
-Overall coverage: 84%.
-
-## Code Review & Fixes Applied
-
-A comprehensive code review identified 7 issues. All were resolved:
-
-1. **pyproject.toml build config** — added `[tool.hatch.build.targets.wheel] packages = ["app"]`
-2. **Lazy imports removed** — `massive` is a core dependency; imports moved to top level
-3. **SSE return type fixed** — `_generate_events` annotated as `AsyncGenerator[str, None]`
-4. **Public `get_tickers()`** — added to `GBMSimulator` to avoid private attribute access
-5. **Correlation constants cleaned up** — removed unused `DEFAULT_CORR`, consolidated into `CROSS_GROUP_CORR`
-6. **Unused test imports removed** — `pytest`, `math`, `asyncio` cleaned from 4 test files
-7. **Massive test mocks fixed** — `source._client` set in tests, patches target correct names
-
-## Demo
-
-A Rich terminal demo is available at `backend/market_data_demo.py`:
+| Module | Covers |
+|---|---|
+| `test_market_hours.py` | Design §4.2 table, holidays, early closes (2026-11-27), session starts |
+| `test_status.py`, `test_cache.py` | Decision table, update rules, baselines, coverage gaps, degraded thresholds, closed-market evidence, snapshot shape |
+| `test_simulator.py`, `test_simulator_source.py` | GBM statistics and correlation, Cholesky fallback, live seeds and fallback, rollover, seeded adds |
+| `test_yahoo_stream.py`, `test_yahoo_quotes.py`, `test_yahoo_source.py` | Frame parsing, REST classification/timeouts, reconnect after error / clean close / heartbeat failure, backoff, resubscription, recovery, late REST, rollover retries |
+| `test_massive.py` | Real `TickerSnapshot.from_dict` parsing, remove/stop during an in-flight poll, auth vs transient failures, lookup classification |
+| `test_lookups.py`, `test_conformance.py` | Lookup adapters (unknown / 503 / no price), provisional eligibility; identical lifecycle contract across all three providers |
+| `test_stream.py`, `test_factory.py`, `test_symbols.py`, `test_models.py` | SSE heartbeat/pending/empty/removal/per-app routers; provider selection; ticker grammar; serialization shapes |
 
 ```bash
 cd backend
-uv run market_data_demo.py
+uv run --extra dev pytest --cov=app
+uv run market_data_demo.py                              # simulator dashboard
+MARKET_DATA_PROVIDER=yahoo uv run market_data_demo.py   # real prices
 ```
-
-Displays a live-updating dashboard with all 10 tickers, sparklines, color-coded direction arrows, and an event log for notable price moves. Runs 60 seconds or until Ctrl+C.
 
 ## Usage for Downstream Code
 
-```python
-from app.market import PriceCache, create_market_data_source
-
-# Startup
-cache = PriceCache()
-source = create_market_data_source(cache)  # Reads MASSIVE_API_KEY
-await source.start(["AAPL", "GOOGL", "MSFT", ...])
-
-# Read prices
-update = cache.get("AAPL")          # PriceUpdate or None
-price = cache.get_price("AAPL")     # float or None
-all_prices = cache.get_all()        # dict[str, PriceUpdate]
-
-# Dynamic watchlist
-await source.add_ticker("TSLA")
-await source.remove_ticker("GOOGL")
-
-# Shutdown
-await source.stop()
-```
+See `backend/CLAUDE.md` "Market Data API" for the caller rules and a lifespan sketch, and `MARKET_DATA_DESIGN.md` §13 for the coordinator, watchlist-add, trade-eligibility and valuation patterns.

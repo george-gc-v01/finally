@@ -3,6 +3,7 @@
 **Date:** 2026-12-01
 **Reviewed commit:** `c5bef02` (`main`, clean working tree)
 **Scope:** `backend/app/market/` (9 modules, 349 statements), `backend/tests/` (6 test modules, 73 tests), `backend/pyproject.toml`
+**Status:** All findings resolved on branch `feat/market-data-v2`. See §8.
 **Measured against:** `PLAN.md` §5, §6 and §12, `MARKET_DATA_DESIGN.md` (the current detailed design), `MARKET_INTERFACE.md`, `MARKET_SIMULATOR.md`, `MASSIVE_API.md`, and the earlier review in `archive/MARKET_DATA_REVIEW.md`.
 
 ---
@@ -187,3 +188,32 @@ Weaknesses:
 4. Add the conformance, concurrency and SSE tests from §5 and §6 alongside the rewrite, using real model objects rather than unspecced mocks.
 5. Run `ruff format` on `tests/`, and run CI on Python 3.12 to match the Docker image.
 6. After the rewrite, update `backend/CLAUDE.md` "Market Data API", `MARKET_DATA_SUMMARY.md` (it still says "selects Massive based on `MASSIVE_API_KEY`" and "73 tests") and `market_data_demo.py`, then re-run this review against PLAN §12's market-data test list.
+
+---
+
+## 8. Resolution (2026-12-01, branch `feat/market-data-v2`)
+
+`MARKET_DATA_DESIGN.md` §16 steps 1–13 are implemented. Results: **232 tests pass** on Python 3.13 and 3.12, line coverage is **97%** (`stream.py` 94%, up from 33%), and `ruff check` / `ruff format --check` are clean. Step 14 (manual smoke test) was run against live Yahoo during the post-market session: REST validation and the WebSocket stream both worked, including `BRK.B`.
+
+| Finding | Fix | Regression test |
+|---|---|---|
+| §3 items 1–8 | New `yahoo_client.py`, `yahoo_stream.py`, `yahoo_quotes.py`, `market_hours.py`, `status.py`, `symbols.py`, `errors.py`, `live_seeds.py`; rewritten `cache.py`, `models.py`, `interface.py`, `factory.py`, `stream.py`; Massive adapted | `test_yahoo_*`, `test_market_hours`, `test_status`, `test_cache`, `test_factory`, `test_stream` |
+| §4.1 Massive `last_trade.timestamp` | `quote_from_snapshot` + magnitude-aware `to_unix_seconds`; Starter-plan fallback to minute/day bars | `test_massive.py::test_regression_real_last_trade_is_parsed`, all with `TickerSnapshot.from_dict` |
+| §4.2 shared SSE router | Router created per call | `test_stream.py::test_router_is_created_per_call`, `test_endpoint_streams_from_its_own_cache` |
+| §4.3 ghost ticker after remove | `cache.update()` rejects untracked tickers; the poller skips tickers no longer desired | `test_massive.py::test_removed_during_poll_is_not_resurrected`, `test_conformance.py` |
+| §4.4 removal not bumping version | `untrack()` bumps `version` | `test_cache.py::test_untrack_bumps_version`, `test_stream.py::test_removal_is_sent_promptly` |
+| §4.5 precision / zero / NaN | No cent rounding (simulator 4 dp); `valid_price()` rejects ≤0/NaN/∞; `timestamp is None` semantics; `None` for unknown percentages; `allow_nan=False` | `test_cache.py::test_invalid_prices_rejected`, `test_precision_preserved`, `test_zero_source_timestamp_is_not_replaced` |
+| §4.6 Massive startup / stop / list sharing | First poll runs inside the task; 5s client timeouts with `retries=1`; `wait_for`; cancelling abandons in-flight results; tickers copied | `test_massive.py::test_start_does_not_block_on_network`, `test_stop_during_poll_writes_nothing`, `test_worker_thread_gets_a_copy_of_tickers` |
+| §4.7 provider inconsistencies | Canonicalisation in `normalize_ticker` (lookups too); `add_ticker` valid before `start()` for every provider; second `start()` raises | `test_conformance.py::test_contract` (all three providers) |
+| §4.8 simulator robustness | `LinAlgError` fallback; injected `np.random.Generator` | `test_simulator.py::test_cholesky_falls_back_on_non_pd_matrix`, `test_seeded_rng_is_deterministic` |
+| §5 test quality | Real model objects; SSE, conformance and concurrency tests; `tests/conftest.py` sets `SIMULATOR_LIVE_SEEDS=false`, `LLM_MOCK=true`; formatting fixed | — |
+| §7.6 docs | `backend/CLAUDE.md`, `backend/README.md`, `MARKET_DATA_SUMMARY.md`, `market_data_demo.py` updated | demo run headless |
+
+**Deviations from `MARKET_DATA_DESIGN.md`** (all small, all within PLAN.md):
+
+- **Massive error classification:** `massive`'s `BadResponse` message is the response body (`{"status":"NOT_AUTHORIZED",...}`), not the HTTP status. `_classify()` matches the status words as well as codes, instead of the design's digits-only regex.
+- **Simulator timestamps** are made strictly increasing, so two ticks within one clock reading are never treated as "not newer" by `update()`.
+- **`stop()`** sets the provider status to `disconnected` for every provider, and **`start()`** raises `RuntimeError` if called twice.
+- **Lookups** normalise their input with `normalize_ticker` (so `"pypl"` → `PYPL`, and bad grammar raises `InvalidTickerError`).
+- **Testability hooks:** `YahooDataSource` accepts `heartbeat_every`, `watchdog_every`, `repair_every` and `sleep`, and exposes `watchdog_tick()`. `SimulatorDataSource` exposes `step_once()`.
+- **Dependencies:** `yfinance>=0.2.54,<2` (resolved to 1.8.0), `holidays`, `websockets`; `httpx` added to the dev extra for `TestClient`.

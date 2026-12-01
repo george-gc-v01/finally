@@ -1,11 +1,8 @@
-"""Pytest configuration and fixtures."""
+"""Pytest configuration. Tests never touch the network (PLAN §12)."""
 
-import pytest
+import os
 
-
-@pytest.fixture
-def event_loop_policy():
-    """Use the default event loop policy for all async tests."""
-    import asyncio
-
-    return asyncio.DefaultEventLoopPolicy()
+# Set before any app import: no live seeds, deterministic mock LLM, simulator provider.
+os.environ["SIMULATOR_LIVE_SEEDS"] = "false"
+os.environ["LLM_MOCK"] = "true"
+os.environ["MARKET_DATA_PROVIDER"] = "simulator"

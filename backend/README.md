@@ -5,15 +5,18 @@ FastAPI backend for the FinAlly AI Trading Workstation.
 ## Structure
 
 - `app/` - Application code
-  - `market/` - Market data subsystem
-    - `models.py` - PriceUpdate dataclass
-    - `cache.py` - Thread-safe price cache
-    - `interface.py` - MarketDataSource abstract interface
-    - `simulator.py` - GBM-based market simulator
-    - `massive_client.py` - Massive/Polygon.io API client
-    - `factory.py` - Data source factory
-    - `stream.py` - SSE streaming endpoint
-    - `seed_prices.py` - Default ticker prices and parameters
+  - `market/` - Market data subsystem (see `planning/MARKET_DATA_DESIGN.md`)
+    - `factory.py` - `create_market_data()`: provider selection on `MARKET_DATA_PROVIDER`
+    - `cache.py` - Thread-safe price cache: membership, coverage generations, provider status
+    - `status.py` - Pure freshness rules (pending / live / stale), daily change, rounding
+    - `models.py` - `Quote`, `QuoteView`, `LookupResult`, enums, `MAX_TRACKED_TICKERS`
+    - `market_hours.py` - Offline NYSE calendar, sessions, early closes
+    - `interface.py` - `MarketDataSource` and `SymbolLookup` contracts
+    - `simulator.py` - GBM simulator, data source and lookup; `live_seeds.py` - Yahoo seeding
+    - `yahoo_client.py` / `yahoo_stream.py` / `yahoo_quotes.py` - Yahoo WebSocket + REST provider
+    - `massive_client.py` - Massive (Polygon.io) poller and lookup (paid plans only)
+    - `stream.py` - SSE endpoint (full snapshots, 5s heartbeat)
+    - `symbols.py`, `errors.py`, `seed_prices.py` - Ticker grammar, error types, seed data
 
 - `tests/` - Unit and integration tests
   - `market/` - Market data tests
@@ -42,8 +45,8 @@ uv run --extra dev pytest -v
 Variables live in `.env` at the **project root** (gitignored; copy from `.env.example`). See `planning/PLAN.md` §5 for the full list and behaviour.
 
 - `OPENROUTER_API_KEY` - Required for LLM chat (not needed when `LLM_MOCK=true`).
-- `MARKET_DATA_PROVIDER` - `simulator` (default), `yahoo` or `massive`. *Not read yet:* the current factory still selects Massive when `MASSIVE_API_KEY` is set, otherwise the simulator; PLAN.md §6 replaces this.
-- `SIMULATOR_LIVE_SEEDS` - Seed simulator prices from Yahoo (planned; default `true`).
+- `MARKET_DATA_PROVIDER` - `simulator` (default), `yahoo` or `massive`. Unknown values stop startup. A `MASSIVE_API_KEY` alone never selects Massive.
+- `SIMULATOR_LIVE_SEEDS` - Seed simulator prices from Yahoo (default `true`; `false` for offline/deterministic runs).
 - `MASSIVE_API_KEY` - Required only for `MARKET_DATA_PROVIDER=massive`.
 - `LLM_MOCK` - `true` returns deterministic mock LLM responses.
 - `DB_PATH` - SQLite file; default `db/finally.db` under the repository root.
@@ -61,7 +64,8 @@ Only `app/main.py` loads it; tests and library modules don't. In Docker, the fil
 ## Demo
 
 ```bash
-uv run market_data_demo.py   # Live terminal dashboard of simulated prices (no .env needed)
+uv run market_data_demo.py                              # Simulated prices (no .env needed)
+MARKET_DATA_PROVIDER=yahoo uv run market_data_demo.py   # Real prices from Yahoo
 ```
 
 ## Development

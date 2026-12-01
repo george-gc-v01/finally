@@ -21,40 +21,49 @@ uv run uvicorn app.main:app --reload --port 8000
 
 ## Market Data API
 
-The market data subsystem lives in `app/market/`. Use these imports:
+The market data subsystem lives in `app/market/` (design: `planning/MARKET_DATA_DESIGN.md`). Import from the package, not submodules:
 
 ```python
-from app.market import PriceCache, PriceUpdate, MarketDataSource, create_market_data_source
+from app.market import (
+    create_market_data, MarketData, PriceCache, normalize_ticker, create_stream_router,
+    PriceStatus, ProviderStatus, LookupResult, MAX_TRACKED_TICKERS,
+    InvalidTickerError, UnknownSymbolError, ProviderUnavailableError, MarketConfigError,
+)
 ```
 
-### Core Types
+### Provider selection
 
-- **`PriceUpdate`** — Immutable dataclass: `ticker`, `price`, `previous_price`, `timestamp`, plus properties `change`, `change_percent`, `direction` ("up"/"down"/"flat"), and `to_dict()` for JSON serialization.
+`create_market_data(env=os.environ) -> MarketData(cache, source, lookup, calendar)` switches on `MARKET_DATA_PROVIDER`: unset/`simulator` (default), `yahoo`, or `massive` (requires `MASSIVE_API_KEY`). An unknown value or `massive` without a key raises `MarketConfigError`, so startup must fail. A `MASSIVE_API_KEY` alone never selects Massive. `SIMULATOR_LIVE_SEEDS` (default true) seeds the simulator from Yahoo.
 
-- **`PriceCache`** — Thread-safe in-memory store. Key methods:
-  - `update(ticker, price, timestamp=None) -> PriceUpdate`
-  - `get(ticker) -> PriceUpdate | None`
-  - `get_price(ticker) -> float | None`
-  - `get_all() -> dict[str, PriceUpdate]`
-  - `remove(ticker)`
-  - `version` property — monotonic counter, increments on every update (for SSE change detection)
+### Rules for callers
 
-- **`MarketDataSource`** — Abstract interface implemented by `SimulatorDataSource` and `MassiveDataSource`. Lifecycle: `start(tickers)` -> `add_ticker()` / `remove_ticker()` -> `stop()`.
+- **Membership is the database's.** Tracked = watchlist ∪ open positions. Only reconciliation (in the tracking coordinator, after the DB commit) calls `cache.track(t)` / `cache.untrack(t)` and `source.add_ticker(t, seed=...)` / `source.remove_ticker(t)`. Providers only write prices, and `cache.update()` rejects untracked tickers.
+- **Canonicalise first.** `normalize_ticker(raw)` (trim, upper, `BRK-B`→`BRK.B`, grammar check → `InvalidTickerError`, i.e. 422). Everything downstream uses canonical tickers.
+- **Read through views.** `cache.view(t)` / `cache.views()` return `QuoteView` with `status` (`pending|live|stale`), `age_seconds`, `daily_change_percent` (`None` while `baseline_status` is pending), computed at read time. `view.to_watchlist_dict()` is the `GET /api/watchlist` item shape. Prices keep quote precision (no cent rounding); unknown is `None`, never 0.
+- **Trading/valuation eligibility:** only `PriceStatus.LIVE` prices may fill a trade, value a snapshot, or count as complete valuation.
+- **Lookups are side-effect free:** `await md.lookup.lookup([t])` → `LookupBatch(found, unknown)`. `t in batch.unknown` → 404 `unknown_symbol`; `ProviderUnavailableError` → 503; a found result with `price is None` → 409 when trading. Judge a provisional quote with `cache.evaluate(result.as_quote())`, and pass the result to `source.add_ticker(t, seed=result)` after commit, so the symbol is not looked up twice.
+- Cap: `MAX_TRACKED_TICKERS = 50` for every provider (enforced by the coordinator).
 
-- **`create_market_data_source(cache)`** — Factory. Returns `MassiveDataSource` if `MASSIVE_API_KEY` is set, otherwise `SimulatorDataSource`.
-
-### SSE Streaming
+### Lifespan sketch
 
 ```python
-from app.market import create_stream_router
-
-router = create_stream_router(price_cache)  # Returns FastAPI APIRouter
-# Endpoint: GET /api/stream/prices (text/event-stream)
+md = create_market_data()                       # MarketConfigError → fail startup
+tracked = list(dict.fromkeys(watchlist + positions))
+for t in tracked:
+    md.cache.track(t)                           # pending entries first
+await md.source.start(tracked)                  # returns promptly, never raises for network
+app.include_router(create_stream_router(md.cache))   # GET /api/stream/prices, before static mount
+...
+await md.source.stop()
 ```
+
+### SSE
+
+`GET /api/stream/prices` sends `retry: 1000`, then full snapshots `{"provider": {name, status}, "market": {state, session}, "prices": {TICKER: {...}}}` on any change (checked every 500ms) and at least every 5s. Every tracked ticker is present (pending ones with `price: null`); an empty set sends `"prices": {}`.
 
 ### Seed Data
 
-Default tickers: AAPL, GOOGL, MSFT, AMZN, TSLA, NVDA, META, JPM, V, NFLX. Seed prices and per-ticker volatility/drift params are in `app/market/seed_prices.py`.
+Default tickers: AAPL, GOOGL, MSFT, AMZN, TSLA, NVDA, META, JPM, V, NFLX. Static seed prices and per-ticker volatility/drift params are in `app/market/seed_prices.py`.
 
 ## Running Tests
 
@@ -67,5 +76,6 @@ uv run --extra dev ruff check app/ tests/ # Lint
 ## Demo
 
 ```bash
-uv run market_data_demo.py   # Live terminal dashboard with simulated prices
+uv run market_data_demo.py                              # Live dashboard, simulator
+MARKET_DATA_PROVIDER=yahoo uv run market_data_demo.py   # Real prices (network)
 ```

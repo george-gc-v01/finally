@@ -1,23 +1,63 @@
-"""Market data subsystem for FinAlly.
+"""Market data subsystem for FinAlly. Import from here, not from submodules.
 
-Public API:
-    PriceUpdate         - Immutable price snapshot dataclass
-    PriceCache          - Thread-safe in-memory price store
-    MarketDataSource    - Abstract interface for data providers
-    create_market_data_source - Factory that selects simulator or Massive
-    create_stream_router - FastAPI router factory for SSE endpoint
+md = create_market_data()          # reads MARKET_DATA_PROVIDER etc.; MarketConfigError
+for t in tickers: md.cache.track(t)
+await md.source.start(tickers)
+md.cache.view("AAPL")              # QuoteView with status / age / daily change
+md.cache.snapshot()                # SSE payload
+await md.lookup.lookup(["PYPL"])   # side-effect-free validation + provisional quote
+await md.source.stop()
 """
 
+from . import market_hours
 from .cache import PriceCache
-from .factory import create_market_data_source
-from .interface import MarketDataSource
-from .models import PriceUpdate
+from .errors import (
+    InvalidTickerError,
+    MarketConfigError,
+    MarketError,
+    ProviderUnavailableError,
+    UnknownSymbolError,
+)
+from .factory import MarketData, create_market_data
+from .interface import MarketDataSource, SymbolLookup, install_lookup
+from .models import (
+    MAX_TRACKED_TICKERS,
+    BaselineStatus,
+    LookupBatch,
+    LookupResult,
+    MarketState,
+    PriceStatus,
+    ProviderStatus,
+    Quote,
+    QuoteView,
+    UpdateResult,
+)
 from .stream import create_stream_router
+from .symbols import normalize_ticker
 
 __all__ = [
-    "PriceUpdate",
+    "market_hours",
     "PriceCache",
+    "MarketData",
+    "create_market_data",
     "MarketDataSource",
-    "create_market_data_source",
+    "SymbolLookup",
+    "install_lookup",
     "create_stream_router",
+    "normalize_ticker",
+    "InvalidTickerError",
+    "MarketConfigError",
+    "MarketError",
+    "ProviderUnavailableError",
+    "UnknownSymbolError",
+    "MAX_TRACKED_TICKERS",
+    "BaselineStatus",
+    "LookupBatch",
+    "LookupResult",
+    "MarketState",
+    "PriceStatus",
+    "ProviderStatus",
+    "Quote",
+    "QuoteView",
+    "UpdateResult",
 ]

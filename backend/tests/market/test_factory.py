@@ -1,79 +1,56 @@
-"""Tests for market data source factory."""
+import pytest
 
-import os
-from unittest.mock import patch
-
-from app.market.cache import PriceCache
-from app.market.factory import create_market_data_source
-from app.market.massive_client import MassiveDataSource
-from app.market.simulator import SimulatorDataSource
+from app.market.errors import MarketConfigError
+from app.market.factory import create_market_data
+from app.market.massive_client import MassiveDataSource, MassiveLookup
+from app.market.simulator import SimulatorDataSource, SimulatorLookup
+from app.market.yahoo_client import YahooDataSource, YahooLookup
 
 
-class TestFactory:
-    """Tests for create_market_data_source factory."""
+@pytest.mark.parametrize(
+    "env", [{}, {"MARKET_DATA_PROVIDER": ""}, {"MARKET_DATA_PROVIDER": " Simulator "}]
+)
+def test_simulator_default(env):
+    md = create_market_data(env)
+    assert isinstance(md.source, SimulatorDataSource) and isinstance(md.lookup, SimulatorLookup)
+    assert md.cache.provider_name == "simulator"
+    assert md.source._live_seeds is True  # default on
 
-    def test_creates_simulator_when_no_api_key(self):
-        """Test that simulator is created when MASSIVE_API_KEY is not set."""
-        cache = PriceCache()
 
-        with patch.dict(os.environ, {}, clear=True):
-            source = create_market_data_source(cache)
+def test_massive_key_alone_never_selects_massive():
+    md = create_market_data({"MASSIVE_API_KEY": "abc"})
+    assert isinstance(md.source, SimulatorDataSource)
 
-        assert isinstance(source, SimulatorDataSource)
 
-    def test_creates_simulator_when_api_key_empty(self):
-        """Test that simulator is created when MASSIVE_API_KEY is empty."""
-        cache = PriceCache()
+@pytest.mark.parametrize("flag", ["false", "0", "no", "OFF"])
+def test_live_seeds_flag(flag):
+    md = create_market_data({"SIMULATOR_LIVE_SEEDS": flag})
+    assert md.source._live_seeds is False and md.source._quotes is None
 
-        with patch.dict(os.environ, {"MASSIVE_API_KEY": ""}, clear=True):
-            source = create_market_data_source(cache)
 
-        assert isinstance(source, SimulatorDataSource)
+def test_yahoo():
+    md = create_market_data({"MARKET_DATA_PROVIDER": "Yahoo "})
+    assert isinstance(md.source, YahooDataSource) and isinstance(md.lookup, YahooLookup)
+    assert md.cache.provider_name == "yahoo"
 
-    def test_creates_simulator_when_api_key_whitespace(self):
-        """Test that simulator is created when MASSIVE_API_KEY is whitespace."""
-        cache = PriceCache()
 
-        with patch.dict(os.environ, {"MASSIVE_API_KEY": "   "}, clear=True):
-            source = create_market_data_source(cache)
+def test_massive_requires_key():
+    with pytest.raises(
+        MarketConfigError, match="MASSIVE_API_KEY is required for the massive provider"
+    ):
+        create_market_data({"MARKET_DATA_PROVIDER": "massive", "MASSIVE_API_KEY": "  "})
 
-        assert isinstance(source, SimulatorDataSource)
 
-    def test_creates_massive_when_api_key_set(self):
-        """Test that Massive client is created when MASSIVE_API_KEY is set."""
-        cache = PriceCache()
+def test_massive_with_key():
+    md = create_market_data({"MARKET_DATA_PROVIDER": "massive", "MASSIVE_API_KEY": "k"})
+    assert isinstance(md.source, MassiveDataSource) and isinstance(md.lookup, MassiveLookup)
 
-        with patch.dict(os.environ, {"MASSIVE_API_KEY": "test-key"}, clear=True):
-            source = create_market_data_source(cache)
 
-        assert isinstance(source, MassiveDataSource)
+def test_unknown_provider_fails():
+    with pytest.raises(MarketConfigError, match="Unknown MARKET_DATA_PROVIDER 'polygon'"):
+        create_market_data({"MARKET_DATA_PROVIDER": "polygon"})
 
-    def test_massive_receives_api_key(self):
-        """Test that Massive client receives the API key."""
-        cache = PriceCache()
 
-        with patch.dict(os.environ, {"MASSIVE_API_KEY": "test-key-123"}, clear=True):
-            source = create_market_data_source(cache)
-
-        assert isinstance(source, MassiveDataSource)
-        assert source._api_key == "test-key-123"
-
-    def test_simulator_receives_cache(self):
-        """Test that simulator receives the cache reference."""
-        cache = PriceCache()
-
-        with patch.dict(os.environ, {}, clear=True):
-            source = create_market_data_source(cache)
-
-        assert isinstance(source, SimulatorDataSource)
-        assert source._cache is cache
-
-    def test_massive_receives_cache(self):
-        """Test that Massive client receives the cache reference."""
-        cache = PriceCache()
-
-        with patch.dict(os.environ, {"MASSIVE_API_KEY": "test-key"}, clear=True):
-            source = create_market_data_source(cache)
-
-        assert isinstance(source, MassiveDataSource)
-        assert source._cache is cache
+def test_reads_os_environ_by_default(monkeypatch):
+    monkeypatch.setenv("MARKET_DATA_PROVIDER", "yahoo")
+    assert isinstance(create_market_data().source, YahooDataSource)
