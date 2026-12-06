@@ -4,64 +4,53 @@
 
 ```bash
 cd backend
-uv sync --extra dev   # Install all dependencies including test/lint tools
+uv sync               # installs runtime deps + the [dependency-groups] dev group (pytest, ruff, httpx, ...)
+uv sync --no-dev      # runtime only (Docker)
 ```
+
+WSL note: `backend/.venv` may be a Windows venv. Use a Linux env outside the repo instead of letting Linux `uv` replace it: `export UV_PROJECT_ENVIRONMENT=$HOME/.venvs/finally-backend UV_LINK_MODE=copy`.
 
 Environment variables come from `.env` at the project root (PLAN.md §5):
 
-- **Local dev:** `app/main.py` calls `load_dotenv(<repo root>/.env, override=False)` once at import, with the path resolved from the code's location (not the working dir). A missing file is silently ignored; shell variables win over the file. Add `python-dotenv` as a dependency when creating `app/main.py`.
-- **Load it only there.** Market modules, other library code and tests must not load `.env`. `tests/conftest.py` sets test values explicitly (e.g. `SIMULATOR_LIVE_SEEDS=false`, `LLM_MOCK=true`) so tests never hit the network.
+- **Local dev:** `app/main.py` calls `load_dotenv(<repo root>/.env, override=False)` once at import, with the path resolved from the code's location (not the working dir). A missing file is silently ignored; shell variables win over the file.
+- **Load it only there.** Market modules, other library code and tests must not load `.env`. `tests/conftest.py` sets every relevant variable explicitly (e.g. `SIMULATOR_LIVE_SEEDS=false`, `LLM_MOCK=true`, empty `MASSIVE_API_KEY`) and blocks non-loopback sockets, so tests never hit the network.
 - **Docker:** passed with `docker run --env-file .env`; the image contains no `.env`, so `load_dotenv` is a no-op.
 
-Run the server (once `app/main.py` exists):
+Run the server:
 
 ```bash
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
+## Layout
+
+- `app/main.py` — `create_app()` + lifespan (DB init → provider → coordinator startup → chat service → 30 s snapshot task). The API is a FastAPI sub-app mounted at `/api` (`app/api/`); static files from `static/` (or `STATIC_DIR`) are mounted last.
+- `app/errors.py` — `ApiError` and the §8 error envelope handlers (404/405 with `Allow`).
+- `app/coordinator.py` — tracking coordinator (lock, reconciliation, `portfolio_epoch`).
+- `app/portfolio/` — trade rules, Decimal valuation, snapshots (`service.py` is the public API).
+- `app/market/` — providers and the price cache (below).
+- Contracts for other modules: `planning/BACKEND_INTERFACES.md`.
+
 ## Market Data API
 
-The market data subsystem lives in `app/market/`. Use these imports:
-
 ```python
-from app.market import PriceCache, PriceUpdate, MarketDataSource, create_market_data_source
+from app.market import PriceCache, create_market_provider, LookupResult
 ```
 
-### Core Types
-
-- **`PriceUpdate`** — Immutable dataclass: `ticker`, `price`, `previous_price`, `timestamp`, plus properties `change`, `change_percent`, `direction` ("up"/"down"/"flat"), and `to_dict()` for JSON serialization.
-
-- **`PriceCache`** — Thread-safe in-memory store. Key methods:
-  - `update(ticker, price, timestamp=None) -> PriceUpdate`
-  - `get(ticker) -> PriceUpdate | None`
-  - `get_price(ticker) -> float | None`
-  - `get_all() -> dict[str, PriceUpdate]`
-  - `remove(ticker)`
-  - `version` property — monotonic counter, increments on every update (for SSE change detection)
-
-- **`MarketDataSource`** — Abstract interface implemented by `SimulatorDataSource` and `MassiveDataSource`. Lifecycle: `start(tickers)` -> `add_ticker()` / `remove_ticker()` -> `stop()`.
-
-- **`create_market_data_source(cache)`** — Factory. Returns `MassiveDataSource` if `MASSIVE_API_KEY` is set, otherwise `SimulatorDataSource`.
-
-### SSE Streaming
-
-```python
-from app.market import create_stream_router
-
-router = create_stream_router(price_cache)  # Returns FastAPI APIRouter
-# Endpoint: GET /api/stream/prices (text/event-stream)
-```
-
-### Seed Data
-
-Default tickers: AAPL, GOOGL, MSFT, AMZN, TSLA, NVDA, META, JPM, V, NFLX. Seed prices and per-ticker volatility/drift params are in `app/market/seed_prices.py`.
+- **`create_market_provider(cache)`** — switches on `MARKET_DATA_PROVIDER` (`simulator` default, `yahoo`, `massive`); returns `MarketProvider(source, lookup)`. Unknown values and `massive` without `MASSIVE_API_KEY` raise `MarketConfigError`. No fallback.
+- **`MarketDataSource`** — `start / stop / add_ticker(ticker, lookup=None) / remove_ticker / get_tickers`. Providers only write prices for tracked tickers; `remove_ticker` does not touch the cache.
+- **`SymbolLookup.lookup(tickers)`** — side-effect-free validation + provisional quotes; raises `ProviderUnavailableError` on transport failure.
+- **`PriceCache`** — `track/untrack` (reconciliation only), `update(...)`, `apply_refresh(LookupResult)`, `set_provider_status(...)`, `serialize(ticker)`, `usable_price(ticker)` (live only), `snapshot()` (full SSE payload). Status (`pending|live|stale`), `age_seconds` and baseline readiness are computed at serialization.
+- `market_hours.py` — America/New_York sessions, offline NYSE calendar, early closes.
+- `yahoo.py` / `yahoo_rest.py` — Yahoo websocket provider (own reconnect loop, heartbeat, degraded detection, baseline catch-up) and the batched REST quote lookup.
+- `stream.py` — `GET /api/stream/prices`: `retry: 1000`, then full snapshots on change (500 ms poll) and at least every 5 s.
 
 ## Running Tests
 
 ```bash
-uv run --extra dev pytest -v              # All tests
-uv run --extra dev pytest --cov=app       # With coverage
-uv run --extra dev ruff check app/ tests/ # Lint
+uv run pytest -v                 # All tests
+uv run pytest --cov=app          # With coverage
+uv run ruff check app/ tests/    # Lint
 ```
 
 ## Demo

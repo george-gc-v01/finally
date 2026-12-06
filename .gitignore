@@ -14,8 +14,8 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
+/lib/
+/lib64/
 parts/
 sdist/
 var/
@@ -215,3 +215,24 @@ __marimo__/
 # Codex review output from the Stop hook
 review_results.md
 review_results.txt
+
+# FinAlly frontend / Node
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/coverage/
+*.tsbuildinfo
+npm-debug.log*
+
+# Playwright (test/)
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Backend static copy of the frontend build (local runs only; the image builds its own)
+backend/static/
+
+# OS
+.DS_Store
+Thumbs.db
