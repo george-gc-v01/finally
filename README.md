@@ -4,8 +4,6 @@ An AI-powered trading workstation: live market data, a simulated $10k portfolio,
 
 Built entirely by coding agents as the capstone project for an agentic AI coding course. The full specification is in [`planning/PLAN.md`](planning/PLAN.md).
 
-> **Status:** the market data subsystem (simulator + Massive) is complete — see [`planning/MARKET_DATA_SUMMARY.md`](planning/MARKET_DATA_SUMMARY.md). The Yahoo provider, portfolio/chat API, frontend, Docker image and start scripts are still in development.
-
 ## Features
 
 - Live prices over SSE with green/red flash animations and sparklines
@@ -26,29 +24,55 @@ Built entirely by coding agents as the capstone project for an agentic AI coding
 
 ## Quick Start
 
+Requirements: [Docker](https://www.docker.com/products/docker-desktop/) (Desktop on macOS/Windows, Engine on Linux).
+
 ```bash
 cp .env.example .env          # Windows: Copy-Item .env.example .env
 # set OPENROUTER_API_KEY (or LLM_MOCK=true to run without one)
 ```
 
-**Docker** (once the Dockerfile lands):
+**Start** (builds the image, starts the container, waits for it and opens the browser):
 
 ```bash
-./scripts/start_mac.sh        # Windows: .\scripts\start_windows.ps1
-# or manually:
-docker build -t finally .
-docker run -v finally-data:/app/db -p 8000:8000 --env-file .env finally
+./scripts/start_mac.sh                 # macOS / Linux
+.\scripts\start_windows.ps1             # Windows PowerShell
 ```
 
-Then open http://localhost:8000.
+If `.env` is missing, the start script creates it from `.env.example` and prints a warning. The scripts are safe to re-run: each run rebuilds the image (fast thanks to layer caching) and replaces the running container.
 
-**Backend development** (works today):
+**Stop** (your portfolio is kept in the `finally-data` volume):
+
+```bash
+./scripts/stop_mac.sh                  # macOS / Linux
+.\scripts\stop_windows.ps1              # Windows PowerShell
+```
+
+If PowerShell blocks the scripts, run them with `powershell -ExecutionPolicy Bypass -File .\scripts\start_windows.ps1`.
+
+**Plain Docker** (open the URL from the logs yourself):
+
+```bash
+docker build -t finally .
+docker run -d --name finally -v finally-data:/app/db -p 8000:8000 --env-file .env finally
+```
+
+Then open http://localhost:8000. To start over with an empty database, stop the app and run `docker volume rm finally-data` (or use the Reset button in the app, which keeps your watchlist).
+
+**Backend development**:
 
 ```bash
 cd backend
-uv sync --extra dev
-uv run --extra dev pytest     # run tests
+uv sync                       # includes the dev group
+uv run pytest                 # run tests
 uv run market_data_demo.py    # live terminal dashboard of simulated prices
+```
+
+**E2E tests** run from the host against a throwaway container (`finally-e2e`, mock LLM, offline simulator, fresh database each start):
+
+```bash
+./scripts/e2e_container.sh start       # build + start on port 8000 (E2E_PORT to change)
+cd test && npx playwright test
+./scripts/e2e_container.sh stop
 ```
 
 ## Configuration
@@ -70,7 +94,7 @@ Set in `.env` at the project root; full behaviour in [PLAN.md §5](planning/PLAN
 backend/     FastAPI uv project (market data, API, DB, LLM)
 frontend/    Next.js static export
 planning/    Specification and agent contracts
-scripts/     Start/stop helpers for Docker
+scripts/     Start/stop helpers for Docker (and the E2E container)
 test/        Playwright E2E tests
 db/          Local SQLite location (gitignored)
 ```

@@ -207,6 +207,8 @@ def print_summary(cache: PriceCache) -> None:
 async def run() -> None:
     """Main demo loop."""
     cache = PriceCache()
+    for t in TICKERS:
+        cache.track(t)
     source = SimulatorDataSource(price_cache=cache, update_interval=0.5)
 
     # Per-ticker price history for sparklines

@@ -1,0 +1,67 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: #0d1117;
+  color: #d6dbe1;
+}
+
+body {
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  background-image:
+    radial-gradient(1200px 500px at 85% -10%, rgba(32, 157, 215, 0.06), transparent 60%),
+    radial-gradient(900px 400px at -10% 110%, rgba(117, 57, 145, 0.06), transparent 60%);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2a323d transparent;
+}
+
+@layer components {
+  .panel {
+    @apply h-full rounded-sm border border-line bg-ink-850/90;
+  }
+  .panel-header {
+    @apply flex h-7 shrink-0 items-center justify-between gap-2 overflow-hidden whitespace-nowrap border-b border-line/70 px-3 text-2xs font-semibold uppercase tracking-[0.14em] text-muted;
+  }
+  .field {
+    @apply rounded-sm border border-line bg-ink-950 px-2 py-1 font-mono text-xs text-text outline-none transition-colors placeholder:text-muted/70 focus:border-primary/70;
+  }
+  .btn-secondary {
+    @apply rounded-sm bg-secondary py-1 text-xs font-semibold uppercase tracking-wider text-white transition hover:brightness-125 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+}
+
+/* Price flash: the class applies the colour instantly; removing it fades back over ~500ms. */
+.wl-row {
+  transition: background-color 500ms ease-out;
+}
+.wl-row.flash-up {
+  background-color: rgba(47, 191, 113, 0.18);
+  transition: none;
+}
+.wl-row.flash-down {
+  background-color: rgba(240, 82, 79, 0.18);
+  transition: none;
+}
+
+.dot-pulse {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: #ecad0a;
+  animation: dot-pulse 900ms ease-in-out infinite;
+}
+@keyframes dot-pulse {
+  0%, 100% { opacity: 0.25; transform: translateY(0); }
+  50% { opacity: 1; transform: translateY(-2px); }
+}

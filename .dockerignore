@@ -1,0 +1,57 @@
+# Secrets and local state - never in the image
+.env
+.env.*
+!.env.example
+db/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# VCS, editors, agent files
+.git
+.gitignore
+.gitattributes
+.github
+.claude
+.vscode
+.idea
+*.swp
+
+# Docs and non-runtime folders
+planning/
+scripts/
+test/
+deploy/
+README.md
+!backend/README.md
+LICENSE
+CLAUDE.md
+**/CLAUDE.md
+
+# Python
+**/__pycache__
+**/*.py[cod]
+**/.venv
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+**/.coverage
+**/htmlcov
+backend/tests/
+
+# Node / Next.js
+**/node_modules
+frontend/.next
+frontend/out
+frontend/coverage
+frontend/test-results
+frontend/playwright-report
+**/*.tsbuildinfo
+**/npm-debug.log*
+
+# Misc
+Dockerfile
+.dockerignore
+**/.DS_Store
+review_results.*
